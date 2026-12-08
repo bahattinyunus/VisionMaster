@@ -1,0 +1,12 @@
+# VisionMaster Core Computer Vision & Testing Dependencies
+opencv-python>=4.8.0
+numpy>=1.24.0
+matplotlib>=3.7.0
+scipy>=1.11.0
+Pillow>=10.0.0
+pytest>=8.0.0
+
+# Optional: Interactive Notebooks & Extended Experiments
+# jupyter>=1.0.0
+# ipykernel>=6.25.0
+# scikit-image>=0.21.0
