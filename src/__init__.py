@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 from types import ModuleType
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"
 
 _SUBMODULES = (
     "camera",
@@ -15,6 +15,9 @@ _SUBMODULES = (
     "detection",
     "segmentation",
     "ai_vision",
+    "geometry3d",
+    "tracking",
+    "metrics",
 )
 
 __all__ = ["__version__", *_SUBMODULES]

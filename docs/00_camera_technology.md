@@ -17,7 +17,8 @@ Bu rehber, **VisionMaster** müfredatının sıfırıncı (temel) modülüdür. 
 4. [Dinamik Aralık ve Shutter Mekaniği: Global vs Rolling Shutter](#4-dinamik-aralık-ve-shutter-mekaniği-global-vs-rolling-shutter)
 5. [ISP (Image Signal Processor) Boru Hattı](#5-isp-image-signal-processor-boru-hattı)
 6. [Lens Bozulmaları (Brown-Conrady) ve Zhang Kalibrasyonu](#6-lens-bozulmaları-brown-conrady-ve-zhang-kalibrasyonu)
-7. [Uygulamalı Notebooklar ve Modül Referansı](#7-uygulamalı-notebooklar-ve-modül-referansı)
+7. [İleri Kamera Fiziği: HDR, Optik Sapmalar, MTF50 ve Wiener Dekonvolüsyonu](#7-i̇leri-kamera-fiziği-hdr-optik-sapmalar-mtf50-ve-wiener-dekonvolüsyonu)
+8. [Uygulamalı Notebooklar ve Modül Referansı](#8-uygulamalı-notebooklar-ve-modül-referansı)
 
 ---
 
@@ -182,12 +183,69 @@ Zhengyou Zhang (2000) tarafından geliştirilen yöntem, bilinen kare boyutuna (
 
 ---
 
-## 7. Uygulamalı Notebooklar ve Modül Referansı
+## 7. İleri Kamera Fiziği: HDR, Optik Sapmalar, MTF50 ve Wiener Dekonvolüsyonu
+
+![Advanced Camera Lab](assets/hdr_mtf_camera_lab.png)
+
+Gerçek bir kamera-lens sistemi yalnızca iğne deliği geometrisi ve Brown-Conrady bükülmesinden ibaret değildir. Yüksek kontrastlı sahnelerin sıkıştırılması, mercek içi ışık düşüşleri, dalga boyuna bağlı renk sapmaları, sistemin uzamsal keskinlik sınırı ve hareket kaynaklı bulanıklığın geri kazanımı da fiziksel kamera modelinin ayrılmaz parçalarıdır.
+
+### 7.1 HDR Görüntüleme: Mertens Pozlama Birleştirme ve Reinhard Ton Eşleme
+Tek bir 8-bit LDR çekim (dinamik aralık $\sim 8$ stop) hem parlak ışık kaynaklarını doyuma uğratmadan hem de derin gölgelerdeki dokuları kaybetmeden yakalayamaz. Bu sınır iki temel yaklaşımla aşılır:
+
+1. **Mertens Pozlama Birleştirme (Exposure Fusion):** Farklı pozlama süreleriyle çekilmiş $K$ adet LDR kareyi ($I_k$) ara bir HDR radyans haritası üretmeden, doğrudan üç kalite ölçütüne göre piksel bazlı ağırlıklandırır: **Kontrast ($C$)**, **Doygunluk ($S$)** ve **İyi Pozlanma ($E$, orta grilik $0.5$'e yakınlık)**:
+   $$W_{ij,k} = (C_{ij,k})^{\omega_C} \cdot (S_{ij,k})^{\omega_S} \cdot (E_{ij,k})^{\omega_E}, \qquad \hat{W}_{ij,k} = \frac{W_{ij,k}}{\sum_{m=1}^{K} W_{ij,m}}$$
+   Ağırlık haritaları Gauss piramidi, görüntüler ise Laplace piramidi ile çok ölçekli birleştirilerek halo artefaktları önlenir (`fuse_hdr_mertens`).
+
+2. **Reinhard Ton Eşleme (Tone Mapping):** Doğrusal `float32` HDR radyans haritasını ($L_w$) sahnenin log-ortalama parlaklığına ($\bar{L}_w$) göre ölçekleyip yüksek ışıkları yumuşakça sıkıştırır (`tone_map_reinhard`):
+   $$\bar{L}_w = \exp\left(\frac{1}{N} \sum_{x,y} \ln\big(\delta + L_w(x,y)\big)\right), \qquad L_d(x,y) = \frac{L(x,y)}{1 + L(x,y)}$$
+   Ardından ekran gösterimi için $\gamma$ kodlaması ($L_{\text{out}} = L_d^{1/\gamma}$) uygulanır.
+
+### 7.2 Optik Vinyet ($\cos^4\theta$) ve Düz Alan (Flat-Field) Kalibrasyonu
+Merceğin optik ekseninden $\theta$ açısı kadar uzaktaki görüntü düzlemi noktalarına ulaşan ışık akısı, geometrik izdüşüm ve açıklık kısalması nedeniyle **$\cos^4\theta$ yasasına** göre azalır:
+
+$$E(\theta) = E(0) \cos^4\theta = \frac{E(0)}{\left(1 + \tan^2\theta\right)^2}$$
+
+Bu köşe kararması (**vignetting**) ve sensör piksel hassasiyet farklılıkları (PRNU), homojen beyaz bir aydınlatma altında çekilen **Düz Alan (Flat-Field)** referans karesi $F(x, y)$ ile düzeltilir (`simulate_vignetting`, `correct_flat_field`):
+
+$$I_{\text{düzeltilmiş}}(x, y) = \frac{I(x, y)}{F(x, y) / \overline{F} + \epsilon}$$
+
+Burada $\overline{F}$, referans karenin uzamsal (veya kanal bazlı) ortalamasıdır; böylece düzeltme sonrası ortalama pozlama korunurken köşelerdeki aydınlanma düşüşü sıfırlanır.
+
+### 7.3 Yanal Kromatik Sapma (Lateral Chromatic Aberration)
+Optik camın kırılma indisi ışığın dalga boyuna bağlıdır ($n(\lambda_{\text{mavi}}) > n(\lambda_{\text{yeşil}}) > n(\lambda_{\text{kırmızı}})$). Bu dispersiyon nedeniyle odak uzaklığı ve büyütme oranı renk kanalına göre farklılık gösterir. Yeşil kanala ($G$) göre Kırmızı ($R$) ve Mavi ($B$) kanalları optik merkez $(c_x, c_y)$ etrafında farklı $s_c$ faktörleriyle ölçeklenir (`simulate_chromatic_aberration`):
+
+$$\begin{bmatrix} x_c \\ y_c \end{bmatrix} = \begin{bmatrix} c_x \\ c_y \end{bmatrix} + s_c \begin{bmatrix} x - c_x \\ y - c_y \end{bmatrix}, \qquad c \in \{R, B\}$$
+
+Merkezde ($x=c_x, y=c_y$) kayma sıfır iken, köşelere yaklaştıkça yüksek kontrastlı kenarlarda karakteristik kırmızı-camgöbeği / mavi-sarı renk saçaklanması (**color fringing**) oluşur.
+
+### 7.4 Eğik Kenar (Slanted-Edge) Yöntemi ile MTF ve MTF50 Analizi
+Piksel sayısı tek başına optik keskinliği ifade etmez; mercek + sensör sisteminin ince detayları ne kadar kontrastla aktarabildiği **Modülasyon Transfer Fonksiyonu (MTF)** ile ölçülür. ISO 12233 **Eğik Kenar (Slanted-Edge)** yönteminde (`compute_mtf_slanted_edge`):
+
+1. Hafif eğik ($\sim 5^\circ$) siyah-beyaz bir kenar boyunca her satırın alt-piksel kenar konumu tespit edilip hizalanır; 4x süper örneklemeyle **Edge Spread Function ($\text{ESF}$)** elde edilir.
+2. Kenar profilinin türevi alınarak sistemin 1B **Line Spread Function ($\text{LSF}$)** yanıtı bulunur:
+   $$\text{LSF}(x) = \frac{d}{dx}\,\text{ESF}(x)$$
+3. $\text{LSF}$'nin normalize Fourier genliği uzamsal frekansa ($f \in [0, 0.5]$ cycles/pixel) karşı **MTF** eğrisini verir:
+   $$\text{MTF}(f) = \frac{\left|\mathcal{F}\{\text{LSF}\}(f)\right|}{\left|\mathcal{F}\{\text{LSF}\}(0)\right|}$$
+4. **MTF50**, $\text{MTF}(f_{50}) = 0.5$ koşulunu sağlayan uzamsal frekanstır. Standart sapması $\sigma$ piksel olan Gauss optik bulanıklığı için teorik sınır $f_{50} = \frac{\sqrt{\ln(2)/2}}{\pi \sigma} \approx \frac{0.1874}{\sigma}$ cycles/pixel değerindedir.
+
+### 7.5 Hareket Bulanıklığı (PSF) ve Fourier Uzayında Wiener Dekonvolüsyonu
+Pozlama süresi boyunca kamera veya nesne $\theta$ doğrultusunda doğrusal hareket ettiğinde görüntü, yönlü bir **Point Spread Function (PSF)** çekirdeği $h(x, y)$ ile konvolüsyona uğrar (`simulate_motion_blur`):
+
+$$b(x, y) = (i * h)(x, y) + n(x, y) \xrightarrow{\mathcal{F}} B(u, v) = H(u, v)\,I(u, v) + N(u, v)$$
+
+Doğrudan ters filtreleme ($1 / H$), $H(u,v) \approx 0$ olan frekanslarda gürültüyü aşırı büyütür. **Wiener Dekonvolüsyonu** (`wiener_deconvolution`), PSF çekirdeğini `ifftshift` ile $(0, 0)$ merkezli hale getirip sıfır faz kayması sağladıktan sonra gürültü-sinyal güç oranı $K$ ile düzenlileştirilmiş optimal MMSE kestirimini uygular:
+
+$$\hat{I}(u, v) = \frac{H^*(u, v)}{|H(u, v)|^2 + K} \, B(u, v)$$
+
+---
+
+## 8. Uygulamalı Notebooklar ve Modül Referansı
 
 Bu dokümandaki tüm teoriyi adım adım deneyimlemek için aşağıdaki interaktif notebookları sırayla çalıştırın:
 
 1. [`01_optics_and_pinhole.ipynb`](../notebooks/00_camera_technology/01_optics_and_pinhole.ipynb) — İnce mercek simülasyonu, f-stop / alan derinliği (DoF) eğrileri, FOV ve 3B tel kafes (wireframe) küp projeksiyonu.
 2. [`02_sensors_bayer_and_isp.ipynb`](../notebooks/00_camera_technology/02_sensors_bayer_and_isp.ipynb) — Bayer CFA mozaiği, OpenCV vs Bilinear demosaicing, ISO bazlı Shot/Read gürültü ve SNR analizi, Rolling Shutter eğilmesi ve uçtan uca ISP boru hattı.
 3. [`03_distortion_and_calibration.ipynb`](../notebooks/00_camera_technology/03_distortion_and_calibration.ipynb) — Barrel vs Pincushion bozulmaları, sentetik 3B satranç tahtası üretimi, Zhang kalibrasyonu, gerçek vs tahmin edilen $K$/$k_1,k_2$ karşılaştırması ve görüntü düzeltme (`undistort`).
+4. [`04_hdr_mtf_and_optical_aberrations.ipynb`](../notebooks/00_camera_technology/04_hdr_mtf_and_optical_aberrations.ipynb) — HDR Mertens & Reinhard ton eşleme, $\cos^4\theta$ vinyet ve flat-field kalibrasyonu, yanal kromatik sapma, slanted-edge MTF50 analizi ve Fourier Wiener dekonvolüsyonu.
 
 Çekirdek API: [`src/camera.py`](../src/camera.py)

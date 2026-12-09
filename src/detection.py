@@ -252,3 +252,158 @@ def detect_circles_hough(
 
     rounded = np.round(circles[0]).astype(int)
     return [(int(x), int(y), int(r)) for x, y, r in rounded]
+
+
+def detect_corners_shi_tomasi(
+    image: np.ndarray,
+    max_corners: int = 100,
+    quality_level: float = 0.01,
+    min_distance: float = 10.0,
+) -> np.ndarray:
+    """Detect strong corners via the Shi-Tomasi minimum-eigenvalue detector.
+
+    Args:
+        image: Input 2D grayscale or 3D color image.
+        max_corners: Maximum number of corners to return (0 for unlimited).
+        quality_level: Minimal accepted corner quality multiplier (> 0, < 1).
+        min_distance: Minimum Euclidean distance between returned corners (>= 0).
+
+    Returns:
+        ``(N, 2)`` ``float32`` array of ``(x, y)`` corner coordinates, or an
+        empty ``(0, 2)`` ``float32`` array when no corners are found.
+    """
+    gray = _to_gray_uint8(image)
+    corners = cv2.goodFeaturesToTrack(
+        gray,
+        maxCorners=int(max_corners),
+        qualityLevel=float(quality_level),
+        minDistance=float(min_distance),
+    )
+    if corners is None or len(corners) == 0:
+        return np.empty((0, 2), dtype=np.float32)
+    return corners.reshape(-1, 2).astype(np.float32)
+
+
+def estimate_homography_ransac(
+    kp1: list,
+    kp2: list,
+    matches: list,
+    ransac_thresh: float = 5.0,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Estimate a 3x3 planar homography matrix from keypoint matches using RANSAC.
+
+    Args:
+        kp1: Query keypoints (``cv2.KeyPoint`` instances or ``(x, y)`` pairs).
+        kp2: Train keypoints (``cv2.KeyPoint`` instances or ``(x, y)`` pairs).
+        matches: Sequence of ``cv2.DMatch`` correspondences.
+        ransac_thresh: Maximum reprojection error threshold in pixels.
+
+    Returns:
+        Tuple ``(H_3x3, mask)`` from ``cv2.findHomography``, or ``(None, None)``
+        if fewer than 4 matches are provided or estimation fails.
+    """
+    if len(matches) < 4:
+        return None, None
+
+    src_coords = [
+        kp1[m.queryIdx].pt if hasattr(kp1[m.queryIdx], "pt") else kp1[m.queryIdx]
+        for m in matches
+    ]
+    dst_coords = [
+        kp2[m.trainIdx].pt if hasattr(kp2[m.trainIdx], "pt") else kp2[m.trainIdx]
+        for m in matches
+    ]
+    src_pts = np.asarray(src_coords, dtype=np.float32).reshape(-1, 1, 2)
+    dst_pts = np.asarray(dst_coords, dtype=np.float32).reshape(-1, 1, 2)
+
+    homography, mask = cv2.findHomography(
+        src_pts,
+        dst_pts,
+        cv2.RANSAC,
+        float(ransac_thresh),
+    )
+    if homography is None or mask is None:
+        return None, None
+    return homography, mask
+
+
+def match_template_normalized(image: np.ndarray, template: np.ndarray) -> dict:
+    """Locate a template inside an image using normalized cross-correlation.
+
+    Runs ``cv2.matchTemplate`` with ``cv2.TM_CCOEFF_NORMED`` on 3-channel BGR
+    inputs when both images are 3-channel color, or on grayscale otherwise.
+
+    Args:
+        image: Target search image (2D grayscale or 3D BGR).
+        template: Template patch (2D grayscale or 3D BGR), no larger than ``image``.
+
+    Returns:
+        Dictionary with keys ``"score"`` (float), ``"top_left"`` ``(x, y)``,
+        ``"bottom_right"`` ``(x, y)``, and ``"response_map"`` (2D float32 array).
+    """
+    if template.shape[0] > image.shape[0] or template.shape[1] > image.shape[1]:
+        raise ValueError(
+            f"Template shape {template.shape[:2]} cannot exceed image shape {image.shape[:2]}."
+        )
+
+    if (
+        image.ndim == 3
+        and template.ndim == 3
+        and image.shape[2] == 3
+        and template.shape[2] == 3
+        and image.dtype == np.uint8
+        and template.dtype == np.uint8
+    ):
+        img_proc = image
+        tmpl_proc = template
+    else:
+        img_proc = _to_gray_uint8(image)
+        tmpl_proc = _to_gray_uint8(template)
+
+    response_map = cv2.matchTemplate(img_proc, tmpl_proc, cv2.TM_CCOEFF_NORMED)
+    _, max_val, _, max_loc = cv2.minMaxLoc(response_map)
+    tmpl_h, tmpl_w = tmpl_proc.shape[:2]
+    top_left = (int(max_loc[0]), int(max_loc[1]))
+    bottom_right = (int(max_loc[0] + tmpl_w), int(max_loc[1] + tmpl_h))
+
+    return {
+        "score": float(max_val),
+        "top_left": top_left,
+        "bottom_right": bottom_right,
+        "response_map": response_map,
+    }
+
+
+def describe_contour_moments(contour: np.ndarray) -> dict:
+    """Compute geometric moments, shape metrics, and Hu moments for a contour.
+
+    Args:
+        contour: Contour points array of shape ``(N, 1, 2)`` or ``(N, 2)``.
+
+    Returns:
+        Dictionary containing ``"moments"``, ``"area"``, ``"perimeter"``,
+        ``"centroid"`` ``(cx, cy)``, ``"circularity"``, and ``"hu_moments"``
+        (flattened 7-element ``float64`` vector).
+    """
+    contour_arr = np.asarray(contour)
+    moments = cv2.moments(contour_arr)
+    area = float(cv2.contourArea(contour_arr))
+    perimeter = float(cv2.arcLength(contour_arr, True))
+
+    if moments["m00"] != 0.0:
+        cx = float(moments["m10"] / moments["m00"])
+        cy = float(moments["m01"] / moments["m00"])
+    else:
+        cx, cy = 0.0, 0.0
+
+    circularity = float(4.0 * np.pi * area / (perimeter ** 2)) if perimeter > 0.0 else 0.0
+    hu_moments = cv2.HuMoments(moments).flatten().astype(np.float64)
+
+    return {
+        "moments": moments,
+        "area": area,
+        "perimeter": perimeter,
+        "centroid": (cx, cy),
+        "circularity": circularity,
+        "hu_moments": hu_moments,
+    }

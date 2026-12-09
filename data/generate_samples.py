@@ -1,6 +1,6 @@
 """Deterministic synthetic dataset generator for VisionMaster.
 
-Generates 8 static computer vision test images and a 20-frame motion sequence
+Generates 16 static computer vision test images and a 20-frame motion sequence
 in ``data/samples/`` using Windows-Unicode-safe image I/O from ``src.utils``.
 
 Run from repository root:
@@ -456,6 +456,253 @@ def generate_motion_frames(rng: np.random.Generator) -> list[np.ndarray]:
     return frames
 
 
+def generate_panorama_pair(rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+    """Generate overlapping (400, 520, 3) cityscape crops for panorama stitching."""
+    h, full_w = 400, 800
+    crop_w = 520
+    overlap_start = 280
+    scene = np.zeros((h, full_w, 3), dtype=np.float32)
+
+    # Sky vertical gradient
+    yy, xx = np.mgrid[0:h, 0:full_w].astype(np.float32)
+    scene[:, :, 0] = np.clip(235.0 - 0.25 * yy, 110, 245)
+    scene[:, :, 1] = np.clip(195.0 - 0.10 * yy, 120, 230)
+    scene[:, :, 2] = np.clip(145.0 + 0.08 * yy, 110, 210)
+
+    scene_u8 = np.clip(scene, 0, 255).astype(np.uint8)
+
+    # Sun & textured clouds
+    cv2.circle(scene_u8, (140, 75), 32, (205, 245, 255), -1, cv2.LINE_AA)
+    cloud_centers = [(210, 65), (245, 58), (275, 70), (490, 62), (530, 55), (565, 68), (680, 80)]
+    for cx, cy in cloud_centers:
+        cv2.circle(scene_u8, (cx, cy), 26, (242, 245, 248), -1, cv2.LINE_AA)
+
+    # Distant mountain range across entire horizon
+    ridge = np.array(
+        [
+            [0, 245], [85, 165], [175, 210], [270, 148], [360, 195],
+            [455, 145], [555, 200], [645, 152], [735, 198], [full_w, 170],
+            [full_w, h], [0, h],
+        ],
+        dtype=np.int32,
+    )
+    cv2.fillPoly(scene_u8, [ridge], (115, 108, 122), lineType=cv2.LINE_AA)
+
+    # City skyline buildings spanning left, overlap [280:520], and right regions
+    buildings = [
+        (25, 190, 110, 325, (92, 102, 120)),
+        (115, 155, 195, 325, (125, 118, 108)),
+        (200, 175, 275, 325, (85, 95, 112)),
+        (280, 130, 355, 325, (118, 132, 148)),
+        (360, 95, 435, 325, (102, 115, 142)),   # Central clocktower landmark
+        (440, 140, 515, 325, (132, 124, 112)),
+        (520, 165, 600, 325, (88, 104, 124)),
+        (605, 135, 685, 325, (124, 116, 106)),
+        (690, 180, 775, 325, (96, 112, 126)),
+    ]
+    for x1, y1, x2, y2, color in buildings:
+        cv2.rectangle(scene_u8, (x1, y1), (x2, y2), color, -1)
+        cv2.rectangle(scene_u8, (x1, y1), (x2, y2), (35, 38, 42), 2)
+        # Roof cornice & spire/antenna details
+        cv2.rectangle(scene_u8, (x1 - 3, y1 - 6), (x2 + 3, y1 + 4), (55, 60, 68), -1)
+        mid_x = (x1 + x2) // 2
+        cv2.line(scene_u8, (mid_x, y1 - 6), (mid_x, y1 - 24), (45, 45, 50), 2)
+        # Lit and unlit windows for strong corner features
+        for wy in range(y1 + 16, y2 - 22, 22):
+            for wx in range(x1 + 10, x2 - 14, 16):
+                lit = ((wx * 7 + wy * 13) % 5) != 0
+                w_col = (165, 225, 245) if lit else (48, 56, 68)
+                cv2.rectangle(scene_u8, (wx, wy), (wx + 9, wy + 12), w_col, -1)
+                cv2.rectangle(scene_u8, (wx, wy), (wx + 9, wy + 12), (32, 34, 38), 1)
+
+    # Clocktower spire & clock face in the overlap zone
+    spire = np.array([[360, 95], [397, 38], [435, 95]], dtype=np.int32)
+    cv2.fillPoly(scene_u8, [spire], (64, 72, 92), lineType=cv2.LINE_AA)
+    cv2.polylines(scene_u8, [spire], True, (30, 32, 36), 2, lineType=cv2.LINE_AA)
+    cv2.circle(scene_u8, (397, 132), 20, (238, 242, 246), -1, lineType=cv2.LINE_AA)
+    cv2.circle(scene_u8, (397, 132), 20, (35, 38, 42), 2, lineType=cv2.LINE_AA)
+    cv2.line(scene_u8, (397, 132), (397, 117), (25, 25, 25), 2, lineType=cv2.LINE_AA)
+    cv2.line(scene_u8, (397, 132), (409, 136), (25, 25, 25), 2, lineType=cv2.LINE_AA)
+
+    # Promenade ground + cobblestone grid + trees + lampposts
+    cv2.rectangle(scene_u8, (0, 325), (full_w, h), (96, 98, 102), -1)
+    cv2.line(scene_u8, (0, 325), (full_w, 325), (45, 48, 52), 2)
+    for gx in range(0, full_w, 28):
+        cv2.line(scene_u8, (gx, 325), (gx - 22, h), (76, 78, 82), 1)
+    for gy in (345, 368, 390):
+        cv2.line(scene_u8, (0, gy), (full_w, gy), (76, 78, 82), 1)
+
+    for tx in (70, 235, 320, 470, 565, 725):
+        cv2.rectangle(scene_u8, (tx - 4, 292), (tx + 4, 330), (52, 68, 92), -1)
+        cv2.circle(scene_u8, (tx, 282), 18, (46, 128, 54), -1, lineType=cv2.LINE_AA)
+        cv2.circle(scene_u8, (tx - 10, 290), 13, (38, 112, 46), -1, lineType=cv2.LINE_AA)
+        cv2.circle(scene_u8, (tx + 10, 290), 13, (56, 142, 62), -1, lineType=cv2.LINE_AA)
+
+    # Fine deterministic micro-texture so descriptors are distinct across repeats
+    micro = rng.normal(0.0, 2.5, size=scene_u8.shape).astype(np.float32)
+    textured = np.clip(scene_u8.astype(np.float32) + micro, 0, 255).astype(np.uint8)
+
+    left = textured[:, :crop_w].copy()
+
+    # Apply subtle perspective + brightness variation for the right camera view
+    src_pts = np.array([[280, 0], [799, 0], [799, 399], [280, 399]], dtype=np.float32)
+    dst_pts = np.array([[282, 4], [796, -2], [798, 401], [280, 396]], dtype=np.float32)
+    homography = cv2.getPerspectiveTransform(src_pts, dst_pts)
+    warped_full = cv2.warpPerspective(
+        textured,
+        homography,
+        (full_w, h),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REFLECT_101,
+    )
+    right_crop = warped_full[:, overlap_start : overlap_start + crop_w].astype(np.float32)
+    right = np.clip(right_crop * 1.03 + 3.0, 0, 255).astype(np.uint8)
+    return left, right
+
+
+def _make_rich_texture(
+    rng: np.random.Generator,
+    height: int,
+    width: int,
+    base_bgr: tuple[int, int, int],
+    freq_scale: float = 1.0,
+) -> np.ndarray:
+    """Create a multi-scale textured BGR surface for reliable stereo matching."""
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    coarse = rng.normal(0.0, 28.0, size=(height // 4 + 2, width // 4 + 2, 3)).astype(np.float32)
+    coarse_up = cv2.resize(coarse, (width, height), interpolation=cv2.INTER_LINEAR)
+    fine = rng.normal(0.0, 14.0, size=(height, width, 3)).astype(np.float32)
+    wave = (
+        14.0 * np.sin(0.18 * freq_scale * xx + 0.11 * yy)
+        + 10.0 * np.cos(0.13 * freq_scale * yy - 0.09 * xx)
+    )[:, :, None]
+    tex = np.array(base_bgr, dtype=np.float32)[None, None, :] + coarse_up + fine + wave
+    return np.clip(tex, 0, 255).astype(np.uint8)
+
+
+def generate_stereo_pair(rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+    """Generate a (360, 480, 3) textured stereo pair with d=4, d=14, and d=26 layers."""
+    h, w = 360, 480
+    pad = 32
+    full_w = w + 2 * pad
+
+    bg_tex = _make_rich_texture(rng, h, full_w, (118, 124, 134), freq_scale=1.0)
+    mid_tex = _make_rich_texture(rng, h, full_w, (92, 152, 188), freq_scale=1.35)
+    fg_tex = _make_rich_texture(rng, h, full_w, (186, 128, 86), freq_scale=1.7)
+
+    # Layer masks defined in left-camera coordinates
+    mid_mask = np.zeros((h, w), dtype=bool)
+    mid_mask[65:205, 65:195] = True  # Midground square
+    yy, xx = np.mgrid[0:h, 0:w]
+    circle_mask = ((xx - 355) ** 2 + (yy - 135) ** 2) <= (62 ** 2)
+    mid_mask |= circle_mask
+
+    fg_mask = np.zeros((h, w), dtype=bool)
+    fg_mask[175:315, 175:315] = True  # Foreground square
+
+    # Left image: sample each layer at canonical x + pad_offset (so right can shift left cleanly)
+    # Using x_canvas = x + pad, right shifts by +d in canvas coordinates -> x_right = x_left - d.
+    left = bg_tex[:, pad : pad + w].copy()
+    left[mid_mask] = mid_tex[:, pad : pad + w][mid_mask]
+    left[fg_mask] = fg_tex[:, pad : pad + w][fg_mask]
+
+    # Right image: background d=4, midground d=14, foreground d=26
+    right = bg_tex[:, pad + 4 : pad + 4 + w].copy()
+
+    mid_mask_r = np.zeros((h, w), dtype=bool)
+    mid_mask_r[:, : w - 14] = mid_mask[:, 14:]
+    right[mid_mask_r] = mid_tex[:, pad + 14 : pad + 14 + w][mid_mask_r]
+
+    fg_mask_r = np.zeros((h, w), dtype=bool)
+    fg_mask_r[:, : w - 26] = fg_mask[:, 26:]
+    right[fg_mask_r] = fg_tex[:, pad + 26 : pad + 26 + w][fg_mask_r]
+
+    return left, right
+
+
+def generate_hdr_bracket(rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Generate 3 exposure-bracketed (360, 480, 3) images (dark interior + bright window)."""
+    h, w = 360, 480
+    radiance = np.full((h, w, 3), (0.07, 0.09, 0.12), dtype=np.float32)
+
+    # Interior wood floor & warm wall gradient
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    wall_tex = 0.02 * np.sin(xx * 0.08) + 0.015 * np.cos(yy * 0.05)
+    radiance[:, :, 0] += 0.03 + wall_tex
+    radiance[:, :, 1] += 0.04 + wall_tex
+    radiance[:, :, 2] += 0.06 + wall_tex
+    radiance[255:, :] = np.array([0.04, 0.055, 0.08], dtype=np.float32)
+
+    # Interior framed artwork on left wall (shadow detail visible in overexposed shot)
+    cv2.rectangle(radiance, (30, 75), (130, 195), (0.14, 0.16, 0.18), -1)
+    cv2.rectangle(radiance, (40, 85), (120, 185), (0.05, 0.12, 0.22), -1)
+    cv2.circle(radiance, (80, 130), 22, (0.24, 0.20, 0.08), -1)
+
+    # Interior bookshelf / cabinet on right (dark shadow detail)
+    cv2.rectangle(radiance, (355, 135), (455, 290), (0.06, 0.08, 0.11), -1)
+    for shelf_y in (175, 215, 255):
+        cv2.line(radiance, (358, shelf_y), (452, shelf_y), (0.14, 0.17, 0.21), 3)
+    for bx in range(365, 445, 14):
+        cv2.rectangle(radiance, (bx, 145), (bx + 10, 173), (0.12, 0.18, 0.26), -1)
+        cv2.rectangle(radiance, (bx, 185), (bx + 9, 213), (0.20, 0.15, 0.10), -1)
+
+    # Bright sunlit window exterior (x=155..330, y=40..220)
+    wx1, wy1, wx2, wy2 = 155, 40, 330, 220
+    # Outer window sill & frame
+    cv2.rectangle(radiance, (wx1 - 8, wy1 - 8), (wx2 + 8, wy2 + 8), (0.16, 0.18, 0.20), -1)
+
+    # Sky, sun, clouds, distant hills & trees inside window
+    win_h, win_w = wy2 - wy1, wx2 - wx1
+    wy_grid = np.linspace(0.0, 1.0, win_h, dtype=np.float32)[:, None]
+    win_sky = np.zeros((win_h, win_w, 3), dtype=np.float32)
+    win_sky[:, :, 0] = 5.5 - 2.0 * wy_grid  # B
+    win_sky[:, :, 1] = 4.2 - 1.2 * wy_grid  # G
+    win_sky[:, :, 2] = 2.8 - 0.5 * wy_grid  # R
+    radiance[wy1:wy2, wx1:wx2] = win_sky
+
+    cv2.circle(radiance, (285, 82), 18, (8.5, 11.0, 12.5), -1, cv2.LINE_AA)
+    cv2.circle(radiance, (205, 92), 20, (7.2, 7.4, 7.6), -1, cv2.LINE_AA)
+    cv2.circle(radiance, (226, 88), 16, (7.5, 7.6, 7.8), -1, cv2.LINE_AA)
+
+    ext_hills = np.array(
+        [[wx1, 175], [195, 145], [245, 165], [295, 140], [wx2, 165], [wx2, wy2], [wx1, wy2]],
+        dtype=np.int32,
+    )
+    cv2.fillPoly(radiance, [ext_hills], (1.6, 2.8, 1.8), lineType=cv2.LINE_AA)
+    cv2.rectangle(radiance, (175, 162), (225, 220), (2.4, 2.8, 3.6), -1)
+    cv2.circle(radiance, (280, 185), 22, (1.1, 2.4, 1.2), -1, cv2.LINE_AA)
+
+    # Window mullions (crossbars)
+    mid_wx = (wx1 + wx2) // 2
+    mid_wy = (wy1 + wy2) // 2
+    cv2.rectangle(radiance, (mid_wx - 3, wy1), (mid_wx + 3, wy2), (0.09, 0.10, 0.12), -1)
+    cv2.rectangle(radiance, (wx1, mid_wy - 3), (wx2, mid_wy + 3), (0.09, 0.10, 0.12), -1)
+
+    exposures = (0.12, 1.0, 6.0)
+    bracketed: list[np.ndarray] = []
+    for exp_time in exposures:
+        linear = np.clip(radiance * exp_time, 0.0, 1.0)
+        srgb = 255.0 * (linear ** (1.0 / 2.2))
+        noisy = srgb + rng.normal(0.0, 1.0, size=srgb.shape)
+        bracketed.append(np.clip(noisy, 0, 255).astype(np.uint8))
+
+    return bracketed[0], bracketed[1], bracketed[2]
+
+
+def generate_slanted_edge() -> np.ndarray:
+    """Generate a (400, 400, 3) 5-degree slanted high-contrast edge with sigma=0.8 blur."""
+    h, w = 400, 400
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+    theta = np.deg2rad(5.0)
+    signed_dist = (xx - w / 2.0) * np.cos(theta) + (yy - h / 2.0) * np.sin(theta)
+
+    # Sub-pixel anti-aliased step before optical Gaussian blur
+    step = np.clip(0.5 + signed_dist, 0.0, 1.0) * 255.0
+    blurred = cv2.GaussianBlur(step.astype(np.float32), (0, 0), sigmaX=0.8, sigmaY=0.8)
+    gray_u8 = np.clip(np.rint(blurred), 0, 255).astype(np.uint8)
+    return np.repeat(gray_u8[:, :, None], 3, axis=2)
+
+
 def main() -> None:
     """Generate all sample images and motion frames into ``data/samples/``."""
     rng = np.random.default_rng(42)
@@ -480,6 +727,26 @@ def main() -> None:
         frame_rel = f"motion_frames/frame_{idx:02d}.png"
         out_path = save_image(frame, get_sample_path(frame_rel))
         print(f"Saved {out_path} ({frame.shape})")
+
+    pano_left, pano_right = generate_panorama_pair(rng)
+    stereo_left, stereo_right = generate_stereo_pair(rng)
+    hdr_under, hdr_mid, hdr_over = generate_hdr_bracket(rng)
+    slanted_edge = generate_slanted_edge()
+
+    v3_assets: list[tuple[str, np.ndarray]] = [
+        ("panorama_left.png", pano_left),
+        ("panorama_right.png", pano_right),
+        ("stereo_left.png", stereo_left),
+        ("stereo_right.png", stereo_right),
+        ("hdr_under.png", hdr_under),
+        ("hdr_mid.png", hdr_mid),
+        ("hdr_over.png", hdr_over),
+        ("slanted_edge.png", slanted_edge),
+    ]
+
+    for filename, image in v3_assets:
+        out_path = save_image(image, get_sample_path(filename))
+        print(f"Saved {out_path} ({image.shape})")
 
 
 if __name__ == "__main__":

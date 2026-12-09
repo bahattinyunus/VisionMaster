@@ -18,6 +18,10 @@ Bu dizin, VisionMaster notebook'ları ve uygulamalı projeleri için determinist
 | `low_contrast_scene.png` | `480 × 640 × 3` | Piksel değerleri çoğunlukla `90–145` aralığına sıkıştırılmış düşük dinamik aralıklı soluk sahne | Histogram Eşitleme (HE) ve `CLAHE` kontrast iyileştirme |
 | `noisy_stripes.png` | `480 × 640 × 3` | Periyodik diyagonal sinüzoidal girişimle bozulmuş temiz geometrik sahne | 2D DFT genlik spektrumu görselleştirme ve frekans alanı (Notch) filtreleme |
 | `banana_scene.png` | `756 × 1344 × 3` | Nano Banana ile üretilmiş stüdyo aydınlatmalı kalibrasyon tahtası, 24'lü renk kartelası, geometrik cisimler ve teknik belge sahnesi | Uçtan uca CV pipeline kıyaslama ve görsel deney sahnesi |
+| `panorama_left.png`, `panorama_right.png` | `400 × 520 × 3` | Zengin dokulu `400 × 800 × 3` şehir/saat kulesi sahnesinden alınan örtüşen (`[0:520]` ve hafif perspektif/parlaklık farkıyla `[280:800]`) iki kamera görüntüsü | Panorama birleştirme, `ORB`/`SIFT` anahtar nokta eşleştirme ve `RANSAC` homografi kestirimi |
+| `stereo_left.png`, `stereo_right.png` | `360 × 480 × 3` | Arka plan (`d=4`), orta plan kare ve daire (`d=14`) ve ön plan nesnesi (`d=26`) içeren çok katmanlı dokulu stereo görüntü çifti | `StereoSGBM` ile çok derinlikli eşitsizlik (disparity) ve derinlik haritası çıkarımı |
+| `hdr_under.png`, `hdr_mid.png`, `hdr_over.png` | `360 × 480 × 3` | Karanlık iç mekan detayları ve parlak güneşli pencere manzarası içeren 3 farklı pozlama (`0.12`, `1.0`, `6.0`) braketi | HDR birleştirme (`MergeMertens`, `MergeDebevec`) ve ton eşleme (Tone Mapping) |
+| `slanted_edge.png` | `400 × 400 × 3` | `sigma=0.8` Gauss optik bulanıklığına sahip yüksek kontrastlı 5° eğimli siyah-beyaz kenar hedefi | `MTF50` (Modülasyon Transfer Fonksiyonu) ve kenar keskinliği (ESF/LSF) analizi |
 | `motion_frames/frame_00.png` .. `frame_19.png` | `20 × (360 × 480 × 3)` | Sabit dokulu arka plan üzerinde hareketli turuncu-kırmızı nesne ve düzgün eğrisel yörünge izleyen mavi kalem/işaretçi | Hareket Algılayıcı (Motion Detector) ve Sanal Boyama (`virtual_painter --demo`) |
 
 ## Yeniden Üretme

@@ -20,6 +20,11 @@ __all__ = [
     "unsharp_mask",
     "compute_dft_spectrum",
     "frequency_filter",
+    "gabor_filter_bank",
+    "apply_laplacian_sharpen",
+    "notch_reject_filter",
+    "build_gaussian_pyramid",
+    "build_laplacian_pyramid",
 ]
 
 _PADDING_MODES = {
@@ -390,3 +395,170 @@ def frequency_filter(
 
     reconstructed = np.real(np.fft.ifft2(np.fft.ifftshift(filtered_shift)))
     return _to_uint8(reconstructed)
+
+
+def _validate_positive_int(value: int, name: str) -> int:
+    """Validate that a parameter is a strictly positive integer."""
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__}.")
+    ivalue = int(value)
+    if ivalue <= 0:
+        raise ValueError(f"{name} must be >= 1, got {ivalue}.")
+    return ivalue
+
+
+def gabor_filter_bank(
+    image: np.ndarray,
+    orientations: int = 4,
+    ksize: int = 21,
+    sigma: float = 4.0,
+    lambd: float = 10.0,
+    gamma: float = 0.5,
+) -> list[np.ndarray]:
+    """Apply an oriented bank of 2D Gabor filters to a grayscale image.
+
+    Generates ``orientations`` evenly spaced kernels over ``[0, pi)`` using
+    ``cv2.getGaborKernel`` and convolves each with the grayscale input.
+
+    Args:
+        image: Input 2D grayscale or 3D color image.
+        orientations: Number of filter orientations (>= 1).
+        ksize: Square Gabor kernel size (positive odd integer).
+        sigma: Gaussian envelope standard deviation (> 0).
+        lambd: Sinusoidal carrier wavelength in pixels (> 0).
+        gamma: Spatial aspect ratio (> 0).
+
+    Returns:
+        List of ``orientations`` ``uint8`` response arrays matching ``(H, W)``.
+    """
+    n_orient = _validate_positive_int(orientations, "orientations")
+    k = _validate_odd_positive_int(ksize, "ksize")
+    sig = _validate_positive_float(sigma, "sigma")
+    wav = _validate_positive_float(lambd, "lambd")
+    asp = _validate_positive_float(gamma, "gamma")
+
+    gray = _to_grayscale(image).astype(np.float32)
+    responses: list[np.ndarray] = []
+    for idx in range(n_orient):
+        theta = idx * np.pi / n_orient
+        kernel = cv2.getGaborKernel((k, k), sig, theta, wav, asp, ktype=cv2.CV_32F)
+        abs_sum = float(np.sum(np.abs(kernel)))
+        if abs_sum > 0.0:
+            kernel = kernel / (0.5 * abs_sum)
+        filtered = cv2.filter2D(gray, cv2.CV_32F, kernel)
+        responses.append(_to_uint8(np.abs(filtered)))
+    return responses
+
+
+def apply_laplacian_sharpen(image: np.ndarray, alpha: float = 0.5) -> np.ndarray:
+    """Sharpen a grayscale or BGR image by subtracting a scaled Laplacian.
+
+    Computes ``image - alpha * Laplacian(image)`` and clips to ``uint8``.
+
+    Args:
+        image: Input 2D grayscale or 3D color image.
+        alpha: Sharpening weight (>= 0).
+
+    Returns:
+        Sharpened ``uint8`` image matching the input shape.
+    """
+    _validate_image(image)
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float, np.number)):
+        raise TypeError(f"alpha must be a real number, got {type(alpha).__name__}.")
+    weight = float(alpha)
+    if not np.isfinite(weight) or weight < 0.0:
+        raise ValueError(f"alpha must be finite and >= 0, got {weight}.")
+
+    src = image.astype(np.float64)
+    laplacian = cv2.Laplacian(src, cv2.CV_64F)
+    sharpened = src - weight * laplacian
+    return _to_uint8(sharpened)
+
+
+def notch_reject_filter(
+    image: np.ndarray,
+    centers: list[tuple[int, int]],
+    radius: float = 10.0,
+) -> np.ndarray:
+    """Suppress periodic frequency components with a symmetric Gaussian notch-reject filter.
+
+    Each entry ``(dx, dy)`` in ``centers`` specifies an offset from the centered
+    DFT origin ``(cy, cx) = (H // 2, W // 2)`` (horizontal offset ``dx``,
+    vertical offset ``dy``), suppressing both ``(cy + dy, cx + dx)`` and its
+    conjugate-symmetric counterpart ``(cy - dy, cx - dx)``.
+
+    Args:
+        image: Input 2D grayscale or 3D color image.
+        centers: Sequence of ``(dx, dy)`` frequency offsets from the DFT center.
+        radius: Notch cutoff radius in frequency pixels (> 0).
+
+    Returns:
+        Filtered ``uint8`` grayscale image of shape ``(H, W)``.
+    """
+    d0 = _validate_positive_float(radius, "radius")
+    gray = _to_grayscale(image).astype(np.float64)
+    rows, cols = gray.shape
+    crow, ccol = rows // 2, cols // 2
+
+    y_coords = np.arange(rows, dtype=np.float64) - crow
+    x_coords = np.arange(cols, dtype=np.float64) - ccol
+    xx, yy = np.meshgrid(x_coords, y_coords)
+
+    mask = np.ones((rows, cols), dtype=np.float64)
+    sigma_notch = max(0.5 * d0, 1e-6)
+    denom = 2.0 * (sigma_notch ** 2)
+
+    for dx, dy in centers:
+        d1_sq = (xx - float(dx)) ** 2 + (yy - float(dy)) ** 2
+        d2_sq = (xx + float(dx)) ** 2 + (yy + float(dy)) ** 2
+        mask *= (1.0 - np.exp(-d1_sq / denom)) * (1.0 - np.exp(-d2_sq / denom))
+
+    fshift = np.fft.fftshift(np.fft.fft2(gray))
+    reconstructed = np.real(np.fft.ifft2(np.fft.ifftshift(fshift * mask)))
+    return _to_uint8(reconstructed)
+
+
+def build_gaussian_pyramid(image: np.ndarray, levels: int = 4) -> list[np.ndarray]:
+    """Build a multi-scale Gaussian pyramid using ``cv2.pyrDown``.
+
+    Args:
+        image: Input 2D or 3D image array.
+        levels: Total number of pyramid levels (>= 1), including level 0.
+
+    Returns:
+        List of ``levels`` images ordered from finest (original resolution) to coarsest.
+    """
+    _validate_image(image)
+    n_levels = _validate_positive_int(levels, "levels")
+
+    pyramid: list[np.ndarray] = [image.copy()]
+    current = pyramid[0]
+    for _ in range(1, n_levels):
+        current = cv2.pyrDown(current)
+        pyramid.append(current)
+    return pyramid
+
+
+def build_laplacian_pyramid(image: np.ndarray, levels: int = 4) -> list[np.ndarray]:
+    """Build a multi-scale Laplacian pyramid from a Gaussian pyramid.
+
+    Args:
+        image: Input 2D or 3D image array.
+        levels: Total number of pyramid levels (>= 1).
+
+    Returns:
+        List of ``levels`` ``float32`` arrays containing ``levels - 1`` band-pass
+        difference levels followed by the coarsest Gaussian base level.
+    """
+    gaussian_pyr = build_gaussian_pyramid(image, levels=levels)
+    laplacian_pyr: list[np.ndarray] = []
+
+    for idx in range(len(gaussian_pyr) - 1):
+        curr = gaussian_pyr[idx]
+        nxt = gaussian_pyr[idx + 1]
+        upsampled = cv2.pyrUp(nxt.astype(np.float32), dstsize=(curr.shape[1], curr.shape[0]))
+        diff = curr.astype(np.float32) - upsampled
+        laplacian_pyr.append(diff)
+
+    laplacian_pyr.append(gaussian_pyr[-1].astype(np.float32))
+    return laplacian_pyr

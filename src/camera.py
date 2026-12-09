@@ -769,3 +769,426 @@ def undistort_image(
 ) -> np.ndarray:
     """Remove radial and tangential lens distortion using ``cv2.undistort``."""
     return cv2.undistort(np.asarray(image), np.asarray(camera_matrix, dtype=np.float64), np.asarray(dist_coeffs, dtype=np.float64))
+
+
+def simulate_vignetting(image: np.ndarray, strength: float = 0.6) -> np.ndarray:
+    """Apply radial optical vignetting (cos^4 falloff) from image center to corners.
+
+    Args:
+        image: Input 2D grayscale or 3D image array.
+        strength: Falloff strength in ``[0.0, 1.0]`` (0 = no vignetting).
+
+    Returns:
+        Vignetted image preserving input shape as ``uint8``.
+    """
+    if not (0.0 <= float(strength) <= 1.0):
+        raise ValueError("strength must be in [0.0, 1.0].")
+    img = np.asarray(image)
+    if img.ndim not in (2, 3):
+        raise ValueError(f"image must be 2D or 3D, got shape {img.shape}.")
+    h, w = img.shape[:2]
+    if h <= 0 or w <= 0:
+        raise ValueError("image height and width must be positive.")
+
+    cx = (w - 1) / 2.0
+    cy = (h - 1) / 2.0
+    r_max = max(math.hypot(cx, cy), 1e-6)
+    yy, xx = np.meshgrid(np.arange(h, dtype=np.float64), np.arange(w, dtype=np.float64), indexing="ij")
+    r_norm = np.hypot(xx - cx, yy - cy) / r_max
+
+    # Optical cos^4(theta) illumination falloff with tan(theta) = r_norm
+    cos4_falloff = 1.0 / ((1.0 + r_norm ** 2) ** 2)
+    mask = 1.0 - float(strength) * (1.0 - cos4_falloff)
+    if img.ndim == 3:
+        mask = mask[:, :, None]
+
+    out = img.astype(np.float64) * mask
+    return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def correct_flat_field(
+    image: np.ndarray,
+    flat_field: np.ndarray,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Compensate illumination falloff or sensor PRNU using a flat-field reference.
+
+    Normalizes ``flat_field`` by its spatial mean (or per-channel spatial mean)
+    and divides ``image`` by the normalized flat field.
+
+    Args:
+        image: Input 2D or 3D image.
+        flat_field: Reference flat-field illumination frame with matching ``(H, W)``.
+        eps: Small positive floor to avoid division by zero.
+
+    Returns:
+        Flat-field corrected ``uint8`` image preserving ``image`` shape.
+    """
+    if eps <= 0:
+        raise ValueError("eps must be positive.")
+    img = np.asarray(image, dtype=np.float64)
+    ff = np.asarray(flat_field, dtype=np.float64)
+    if img.ndim not in (2, 3):
+        raise ValueError(f"image must be 2D or 3D, got shape {img.shape}.")
+    if ff.ndim not in (2, 3):
+        raise ValueError(f"flat_field must be 2D or 3D, got shape {ff.shape}.")
+    if img.shape[:2] != ff.shape[:2]:
+        raise ValueError(
+            f"Spatial shape mismatch: image {img.shape[:2]} vs flat_field {ff.shape[:2]}."
+        )
+    if ff.ndim == 3:
+        if img.ndim == 2:
+            raise ValueError("Cannot apply a 3D flat_field to a 2D grayscale image.")
+        if img.shape[2] != ff.shape[2]:
+            raise ValueError(
+                f"Channel mismatch: image has {img.shape[2]} channels vs flat_field {ff.shape[2]}."
+            )
+        ff_mean = np.mean(ff, axis=(0, 1), keepdims=True)
+        ff_norm = ff / np.maximum(ff_mean, float(eps))
+    else:
+        ff_mean = float(np.mean(ff))
+        ff_norm = ff / max(ff_mean, float(eps))
+        if img.ndim == 3:
+            ff_norm = ff_norm[:, :, None]
+
+    corrected = img / np.maximum(ff_norm, float(eps))
+    return np.clip(np.rint(corrected), 0, 255).astype(np.uint8)
+
+
+def simulate_chromatic_aberration(
+    bgr_image: np.ndarray,
+    red_scale: float = 1.01,
+    blue_scale: float = 0.99,
+) -> np.ndarray:
+    """Simulate lateral chromatic aberration by radially scaling R and B relative to G.
+
+    Args:
+        bgr_image: Input 3-channel ``(H, W, 3)`` BGR image.
+        red_scale: Radial magnification factor for Red (channel 2).
+        blue_scale: Radial magnification factor for Blue (channel 0).
+
+    Returns:
+        BGR ``uint8`` image exhibiting radial color fringing away from center.
+    """
+    if red_scale <= 0 or blue_scale <= 0:
+        raise ValueError("red_scale and blue_scale must be positive.")
+    img = np.asarray(bgr_image)
+    if img.ndim != 3 or img.shape[2] != 3:
+        raise ValueError(f"bgr_image must have shape (H, W, 3), got {img.shape}.")
+    if img.dtype != np.uint8:
+        img = np.clip(np.rint(img), 0, 255).astype(np.uint8)
+
+    h, w, _ = img.shape
+    cx = (w - 1) / 2.0
+    cy = (h - 1) / 2.0
+    yy, xx = np.meshgrid(np.arange(h, dtype=np.float32), np.arange(w, dtype=np.float32), indexing="ij")
+
+    out = img.copy()
+    for ch, scale in ((0, float(blue_scale)), (2, float(red_scale))):
+        map_x = (cx + (xx - cx) / np.float32(scale)).astype(np.float32)
+        map_y = (cy + (yy - cy) / np.float32(scale)).astype(np.float32)
+        out[:, :, ch] = cv2.remap(
+            img[:, :, ch],
+            map_x,
+            map_y,
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+    return out
+
+
+def compute_mtf_slanted_edge(image: np.ndarray) -> dict:
+    """Compute ESF, LSF, MTF curve, and MTF50 using the slanted-edge method.
+
+    Converts the input to float64 grayscale, locates and aligns the edge across
+    central rows (using 4x super-sampled binning when the edge is slanted, or
+    direct row averaging for vertical edges), differentiates ESF to LSF, and
+    computes normalized FFT magnitude up to Nyquist (0.5 cycles/pixel).
+
+    Args:
+        image: Input 2D grayscale or 3D BGR image containing a vertical or
+            slightly slanted step edge.
+
+    Returns:
+        Dictionary with keys ``"esf"``, ``"lsf"``, ``"frequencies"``, ``"mtf"``,
+        and ``"mtf50"`` (float in cycles/pixel).
+    """
+    arr = np.asarray(image)
+    if arr.ndim == 3 and arr.shape[2] == 3:
+        gray = cv2.cvtColor(arr.astype(np.float32), cv2.COLOR_BGR2GRAY).astype(np.float64)
+    elif arr.ndim == 2:
+        gray = arr.astype(np.float64)
+    else:
+        raise ValueError(f"image must be 2D grayscale or (H, W, 3) BGR, got shape {arr.shape}.")
+
+    h, w = gray.shape
+    if h < 4 or w < 8:
+        raise ValueError(f"image dimensions must be at least (4, 8), got {gray.shape}.")
+
+    r0 = int(0.15 * h) if h >= 20 else 0
+    r1 = int(0.85 * h) if h >= 20 else h
+    roi = gray[r0:r1, :]
+    rh = roi.shape[0]
+
+    gx = np.abs(np.diff(roi, axis=1))
+    cols = np.arange(w - 1, dtype=np.float64) + 0.5
+    edge_x = np.empty(rh, dtype=np.float64)
+    for idx in range(rh):
+        g = gx[idx]
+        pk = int(np.argmax(g))
+        lo = max(0, pk - 6)
+        hi = min(w - 1, pk + 7)
+        gw = np.maximum(g[lo:hi] - 0.1 * g[lo:hi].max(), 0.0)
+        weight_sum = float(gw.sum())
+        if weight_sum > 1e-8:
+            edge_x[idx] = float(np.sum(cols[lo:hi] * gw) / weight_sum)
+        else:
+            edge_x[idx] = pk + 0.5
+
+    rows_y = np.arange(rh, dtype=np.float64)
+    slope, intercept = np.polyfit(rows_y, edge_x, 1)
+    fitted_x = slope * rows_y + intercept
+
+    margin = float(min(np.min(fitted_x), (w - 1) - np.max(fitted_x)))
+    half_span = max(4.0, min(32.0, margin - 1.0)) if margin >= 5.0 else min(w / 2.0 - 1.0, 24.0)
+
+    if abs(slope) >= 0.01 and rh >= 12 and half_span >= 4.0:
+        dx = 0.25
+        bin_edges = np.arange(-half_span - dx / 2.0, half_span + dx, dx)
+        n_bins = len(bin_edges) - 1
+        x_grid = np.arange(w, dtype=np.float64)
+        rel_x = (x_grid[None, :] - fitted_x[:, None]).ravel()
+        flat_val = roi.ravel()
+        in_win = (rel_x >= bin_edges[0]) & (rel_x < bin_edges[-1])
+        bin_idx = np.clip(
+            np.floor((rel_x[in_win] - bin_edges[0]) / dx).astype(np.int64),
+            0,
+            n_bins - 1,
+        )
+        sums = np.bincount(bin_idx, weights=flat_val[in_win], minlength=n_bins)
+        cnts = np.bincount(bin_idx, minlength=n_bins)
+        valid = cnts > 0
+        if np.sum(valid) >= 4:
+            esf = np.interp(np.arange(n_bins), np.flatnonzero(valid), sums[valid] / cnts[valid])
+        else:
+            dx = 1.0
+            esf = np.mean(roi, axis=0)
+    else:
+        dx = 1.0
+        esf = np.mean(roi, axis=0)
+
+    lsf = np.diff(esf)
+    if float(np.sum(lsf)) < 0.0:
+        lsf = -lsf
+
+    freqs = np.fft.rfftfreq(len(lsf), d=dx)
+    nyq_mask = freqs <= 0.5 + 1e-9
+    freqs = freqs[nyq_mask].astype(np.float64)
+
+    win = np.hanning(len(lsf))
+    lsf_win = lsf * win
+    if float(np.sum(np.abs(lsf_win))) < 1e-12:
+        lsf_win = lsf
+
+    mag = np.abs(np.fft.rfft(lsf_win))[nyq_mask]
+    dc = float(mag[0]) if len(mag) > 0 else 0.0
+    if dc <= 1e-12:
+        mtf = np.zeros_like(freqs, dtype=np.float64)
+        if len(mtf) > 0:
+            mtf[0] = 1.0
+        return {
+            "esf": esf.astype(np.float64),
+            "lsf": lsf.astype(np.float64),
+            "frequencies": freqs,
+            "mtf": mtf,
+            "mtf50": 0.0,
+        }
+
+    mtf = (mag / dc).astype(np.float64)
+    below = np.flatnonzero(mtf <= 0.5)
+    if len(below) == 0:
+        mtf50 = float(freqs[-1])
+    else:
+        idx = int(below[0])
+        if idx == 0:
+            mtf50 = float(freqs[0])
+        else:
+            f0, f1 = float(freqs[idx - 1]), float(freqs[idx])
+            m0, m1 = float(mtf[idx - 1]), float(mtf[idx])
+            mtf50 = float(f0 + (0.5 - m0) * (f1 - f0) / (m1 - m0)) if m1 != m0 else f1
+
+    return {
+        "esf": esf.astype(np.float64),
+        "lsf": lsf.astype(np.float64),
+        "frequencies": freqs,
+        "mtf": mtf,
+        "mtf50": float(mtf50),
+    }
+
+
+def fuse_hdr_mertens(images: list[np.ndarray]) -> np.ndarray:
+    """Fuse an exposure-bracketed sequence into a well-exposed LDR image via Mertens.
+
+    Args:
+        images: List of at least 2 BGR images with identical ``(H, W, 3)`` shape.
+
+    Returns:
+        Fused ``uint8`` BGR image.
+    """
+    if len(images) < 2:
+        raise ValueError("images must contain at least 2 exposure-bracketed frames.")
+
+    prepared: list[np.ndarray] = []
+    ref_shape: tuple[int, ...] | None = None
+    for idx, img in enumerate(images):
+        arr = np.asarray(img)
+        if arr.ndim != 3 or arr.shape[2] != 3:
+            raise ValueError(f"Image at index {idx} must have shape (H, W, 3), got {arr.shape}.")
+        if ref_shape is None:
+            ref_shape = arr.shape
+        elif arr.shape != ref_shape:
+            raise ValueError(
+                f"Shape mismatch at index {idx}: expected {ref_shape}, got {arr.shape}."
+            )
+        if arr.dtype != np.uint8:
+            arr = np.clip(np.rint(arr), 0, 255).astype(np.uint8)
+        prepared.append(arr)
+
+    fusion = cv2.createMergeMertens().process(prepared)
+    fusion = np.nan_to_num(fusion, nan=0.0, posinf=1.0, neginf=0.0)
+    return np.clip(np.rint(np.clip(fusion, 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8)
+
+
+def tone_map_reinhard(
+    hdr_float_image: np.ndarray,
+    gamma: float = 2.2,
+    intensity: float = 0.0,
+) -> np.ndarray:
+    """Tone-map a linear HDR float32 BGR image to displayable uint8 using Reinhard.
+
+    Args:
+        hdr_float_image: Non-negative ``(H, W, 3)`` HDR radiance image.
+        gamma: Display gamma exponent (> 0).
+        intensity: Reinhard brightness adaptation offset in ``[-8.0, 8.0]``.
+
+    Returns:
+        Tone-mapped ``uint8`` BGR image.
+    """
+    if gamma <= 0:
+        raise ValueError("gamma must be positive.")
+    hdr = np.asarray(hdr_float_image, dtype=np.float32)
+    if hdr.ndim != 3 or hdr.shape[2] != 3:
+        raise ValueError(f"hdr_float_image must have shape (H, W, 3), got {hdr.shape}.")
+    if not np.all(np.isfinite(hdr)) or np.any(hdr < 0):
+        raise ValueError("hdr_float_image must contain finite, non-negative values.")
+
+    tonemap = cv2.createTonemapReinhard(gamma=float(gamma), intensity=float(intensity))
+    ldr = tonemap.process(hdr)
+    ldr = np.nan_to_num(ldr, nan=0.0, posinf=1.0, neginf=0.0)
+    return np.clip(np.rint(np.clip(ldr, 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8)
+
+
+def simulate_motion_blur(
+    image: np.ndarray,
+    kernel_size: int = 15,
+    angle_deg: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply directional linear motion blur and return ``(blurred_uint8, psf_float64)``.
+
+    Args:
+        image: Input 2D or 3D image.
+        kernel_size: Size of the square PSF kernel (>= 1).
+        angle_deg: Motion angle in degrees (counter-clockwise from horizontal).
+
+    Returns:
+        Tuple ``(blurred_uint8, psf_float64)`` where ``psf_float64`` sums to 1.0.
+    """
+    img = np.asarray(image)
+    if img.ndim not in (2, 3):
+        raise ValueError(f"image must be 2D or 3D, got shape {img.shape}.")
+    if isinstance(kernel_size, bool) or int(kernel_size) != kernel_size or kernel_size < 1:
+        raise ValueError("kernel_size must be a positive integer >= 1.")
+
+    k = int(kernel_size)
+    if k == 1:
+        psf = np.ones((1, 1), dtype=np.float64)
+    else:
+        psf = np.zeros((k, k), dtype=np.float64)
+        psf[k // 2, :] = 1.0
+        center = ((k - 1) / 2.0, (k - 1) / 2.0)
+        rot_mat = cv2.getRotationMatrix2D(center, float(angle_deg), 1.0)
+        psf = cv2.warpAffine(psf, rot_mat, (k, k), flags=cv2.INTER_LINEAR)
+        psf = np.maximum(psf, 0.0)
+        psf_sum = float(psf.sum())
+        if psf_sum <= 1e-12:
+            psf[k // 2, :] = 1.0
+            psf_sum = float(psf.sum())
+        psf /= psf_sum
+
+    blurred = cv2.filter2D(
+        img.astype(np.float64),
+        cv2.CV_64F,
+        psf,
+        borderType=cv2.BORDER_REPLICATE,
+    )
+    blurred_u8 = np.clip(np.rint(blurred), 0, 255).astype(np.uint8)
+    return blurred_u8, psf.astype(np.float64)
+
+
+def wiener_deconvolution(
+    blurred: np.ndarray,
+    psf: np.ndarray,
+    k: float = 0.01,
+) -> np.ndarray:
+    """Restore a blurred image using frequency-domain Wiener deconvolution.
+
+    Pads ``psf`` into ``(H, W)`` and centers its anchor at ``(0, 0)`` via
+    ``np.fft.ifftshift`` to prevent spatial shifts, then evaluates
+    ``H* / (|H|^2 + k)`` in the 2D Fourier domain.
+
+    Args:
+        blurred: Motion-blurred 2D grayscale or 3D BGR image.
+        psf: 2D Point Spread Function kernel (smaller than or equal to ``blurred``).
+        k: Wiener regularization constant (noise-to-signal power ratio, ``>= 0``).
+
+    Returns:
+        Deconvolved image clipped to ``[0, 255]`` as ``uint8``.
+    """
+    if k < 0:
+        raise ValueError("k must be non-negative.")
+    img = np.asarray(blurred, dtype=np.float64)
+    if img.ndim not in (2, 3):
+        raise ValueError(f"blurred must be 2D or 3D, got shape {img.shape}.")
+    psf_arr = np.asarray(psf, dtype=np.float64)
+    if psf_arr.ndim != 2:
+        raise ValueError(f"psf must be 2D, got shape {psf_arr.shape}.")
+
+    h, w = img.shape[:2]
+    kh, kw = psf_arr.shape
+    if kh == 0 or kw == 0 or kh > h or kw > w:
+        raise ValueError(
+            f"psf shape {psf_arr.shape} must fit within image spatial shape {(h, w)}."
+        )
+
+    psf_sum = float(psf_arr.sum())
+    if psf_sum <= 1e-12:
+        raise ValueError("psf sum must be positive.")
+    psf_norm = psf_arr / psf_sum
+
+    padded = np.zeros((h, w), dtype=np.float64)
+    y0 = h // 2 - kh // 2
+    x0 = w // 2 - kw // 2
+    padded[y0 : y0 + kh, x0 : x0 + kw] = psf_norm
+
+    psf_centered = np.fft.ifftshift(padded)
+    h_fft = np.fft.fft2(psf_centered)
+    wiener_filter = np.conj(h_fft) / np.maximum((np.abs(h_fft) ** 2) + float(k), 1e-12)
+
+    if img.ndim == 2:
+        b_fft = np.fft.fft2(img)
+        restored = np.real(np.fft.ifft2(b_fft * wiener_filter))
+    else:
+        b_fft = np.fft.fft2(img, axes=(0, 1))
+        restored = np.real(np.fft.ifft2(b_fft * wiener_filter[:, :, None], axes=(0, 1)))
+
+    return np.clip(np.rint(restored), 0, 255).astype(np.uint8)

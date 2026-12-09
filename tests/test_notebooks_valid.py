@@ -30,13 +30,18 @@ def _strip_ipython_magics(source: str) -> str:
 
 def test_minimum_notebook_inventory() -> None:
     notebooks = _discover_notebooks()
-    assert len(notebooks) >= 12, (
-        f"Expected at least 12 notebooks under {NOTEBOOKS_DIR}, found {len(notebooks)}"
+    assert len(notebooks) >= 19, (
+        f"Expected at least 19 notebooks under {NOTEBOOKS_DIR}, found {len(notebooks)}"
     )
     rel_paths = [str(p.relative_to(NOTEBOOKS_DIR)).replace("\\", "/") for p in notebooks]
-    assert any("00_camera_technology" in rel for rel in rel_paths), (
-        f"Missing 00_camera_technology notebook(s) in: {rel_paths}"
-    )
+    for required_dir in (
+        "00_camera_technology",
+        "06_3d_vision_and_tracking",
+        "07_metrics_and_evaluation",
+    ):
+        assert any(required_dir in rel for rel in rel_paths), (
+            f"Missing {required_dir} notebook(s) in: {rel_paths}"
+        )
 
 
 @pytest.mark.parametrize(
