@@ -162,7 +162,6 @@ Gelişim sürecini takip etmek ve katkıda bulunmak için issue açabilir veya p
 
 © 2025–2026 VisionMaster Hub • [MIT Lisansı](LICENSE) altında yayınlanmıştır.
 
-<sub>Design by <strong>Arat Dynamics</strong></sub>
 
 </div>
 
